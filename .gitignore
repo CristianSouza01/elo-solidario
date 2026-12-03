@@ -1,0 +1,5 @@
+test/site/
+test/shots/
+test/foto.jpg
+.firebase/
+*.log

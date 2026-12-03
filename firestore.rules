@@ -1,0 +1,142 @@
+rules_version = '2';
+
+// Regras de segurança do Elo Solidário.
+// Tudo que não está liberado aqui é bloqueado.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function logado() { return request.auth != null; }
+    function eu() { return request.auth.uid; }
+    function novo() { return request.resource.data; }
+    function mudou() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function texto(v, max) { return v is string && v.size() <= max; }
+    function itemAtual(id) { return get(/databases/$(database)/documents/items/$(id)).data; }
+
+    // Perfil público: nome e bairro. Só o dono escreve.
+    match /perfis/{uid} {
+      allow read: if logado();
+      allow create, update: if logado() && eu() == uid
+        && novo().keys().hasOnly(['nome', 'bairro', 'papel', 'criadoEm'])
+        && texto(novo().nome, 40) && novo().nome.size() > 0
+        && texto(novo().bairro, 60) && novo().bairro.size() > 0
+        && texto(novo().papel, 20);
+      allow delete: if logado() && eu() == uid;
+    }
+
+    // Itens da vitrine: qualquer pessoa vê; cada mudança de status tem a sua regra.
+    match /items/{itemId} {
+      // Alguém (que não é o doador) reserva um item disponível.
+      function reservando() {
+        return resource.data.status == 'disponivel'
+          && resource.data.doadorId != eu()
+          && novo().status == 'reservado'
+          && novo().reservadoPor == eu()
+          && mudou().hasOnly(['status', 'reservadoPor', 'quando', 'reservadoEm']);
+      }
+      // Doador ou quem reservou cancela: o item volta para a vitrine.
+      function cancelando() {
+        return resource.data.status == 'reservado'
+          && (eu() == resource.data.doadorId || eu() == resource.data.reservadoPor)
+          && novo().status == 'disponivel'
+          && !('reservadoPor' in novo())
+          && mudou().hasOnly(['status', 'reservadoPor', 'quando', 'reservadoEm']);
+      }
+      // Só o doador conclui, e só com o código certo. O código fica em /codigos, que o doador não consegue ler.
+      function entregando() {
+        return resource.data.status == 'reservado'
+          && eu() == resource.data.doadorId
+          && novo().status == 'entregue'
+          && mudou().hasOnly(['status', 'entregueEm', 'codigoInformado'])
+          && novo().codigoInformado == get(/databases/$(database)/documents/codigos/$(itemId)).data.codigo;
+      }
+      // Quem recebeu avalia de 1 a 5 estrelas, uma vez concluída a entrega.
+      function avaliando() {
+        return resource.data.status == 'entregue'
+          && eu() == resource.data.reservadoPor
+          && mudou().hasOnly(['nota', 'agradecimento'])
+          && novo().nota is int && novo().nota >= 1 && novo().nota <= 5
+          && texto(novo().agradecimento, 280);
+      }
+
+      allow read: if true;
+
+      allow create: if logado()
+        && novo().keys().hasOnly(['titulo', 'categoria', 'estado', 'descricao', 'tamanho', 'ponto', 'bairro', 'lat', 'lng', 'fotoId', 'retirada', 'doadorId', 'status', 'criadoEm'])
+        && novo().doadorId == eu()
+        && novo().status == 'disponivel'
+        && texto(novo().titulo, 80) && novo().titulo.size() > 0
+        && texto(novo().ponto, 80) && novo().ponto.size() > 0
+        && texto(novo().categoria, 30) && texto(novo().estado, 20)
+        && texto(novo().descricao, 400) && texto(novo().tamanho, 30) && texto(novo().bairro, 60)
+        && novo().retirada is list && novo().retirada.size() <= 4;
+
+      // O doador tira o item da vitrine enquanto ninguém reservou.
+      allow delete: if logado() && resource.data.doadorId == eu() && resource.data.status == 'disponivel';
+
+      allow update: if logado() && (reservando() || cancelando() || entregando() || avaliando());
+    }
+
+    // Código de retirada: só quem reservou consegue ler.
+    match /codigos/{itemId} {
+      allow read: if logado() && resource.data.receptor == eu();
+      allow create, update: if logado()
+        && novo().keys().hasOnly(['codigo', 'receptor', 'doador'])
+        && novo().receptor == eu()
+        && novo().codigo is string && novo().codigo.matches('^[0-9]{4}$')
+        && getAfter(/databases/$(database)/documents/items/$(itemId)).data.reservadoPor == eu()
+        && getAfter(/databases/$(database)/documents/items/$(itemId)).data.status == 'reservado'
+        && novo().doador == getAfter(/databases/$(database)/documents/items/$(itemId)).data.doadorId;
+      allow delete: if logado() && (resource.data.receptor == eu() || resource.data.doador == eu());
+    }
+
+    // Conversa da reserva: doador, quem reservou e o voluntário do transporte.
+    match /chats/{itemId} {
+      function participante() {
+        let it = itemAtual(itemId);
+        let tr = /databases/$(database)/documents/transportes/$(itemId);
+        return eu() == it.doadorId
+          || eu() == it.get('reservadoPor', '')
+          || (exists(tr) && get(tr).data.get('voluntario', '') == eu());
+      }
+      allow read, delete: if logado() && participante();
+      allow create, update: if logado() && participante()
+        && novo().keys().hasOnly(['msgs'])
+        && novo().msgs is list && novo().msgs.size() <= 100;
+    }
+
+    // Pedidos de transporte: quem reservou pede, um voluntário aceita.
+    match /transportes/{itemId} {
+      allow read: if logado();
+      allow create: if logado()
+        && novo().keys().hasOnly(['pedidoPor', 'dia', 'status', 'criadoEm'])
+        && novo().pedidoPor == eu()
+        && novo().status == 'aberto'
+        && texto(novo().dia, 20)
+        && itemAtual(itemId).get('reservadoPor', '') == eu();
+      allow update: if logado() && mudou().hasOnly(['status', 'voluntario']) && (
+          // um voluntário aceita
+          (resource.data.status == 'aberto' && resource.data.pedidoPor != eu()
+            && novo().status == 'aceito' && novo().voluntario == eu())
+          // o voluntário desiste e o pedido volta a ficar aberto
+          || (resource.data.get('voluntario', '') == eu()
+            && novo().status == 'aberto' && !('voluntario' in novo()))
+        );
+      allow delete: if logado() && (resource.data.pedidoPor == eu() || itemAtual(itemId).doadorId == eu());
+    }
+
+    // Fotos dos itens, comprimidas no próprio celular.
+    match /fotos/{fotoId} {
+      allow read: if true;
+      allow create: if logado()
+        && novo().keys().hasOnly(['dono', 'dados', 'criadoEm'])
+        && novo().dono == eu()
+        && novo().dados is string && novo().dados.size() < 800000;
+      allow delete: if logado() && resource.data.dono == eu();
+    }
+
+    // Dados privados de cada pessoa: lista do que precisa e testes com os itens de exemplo.
+    match /data/users/{uid}/{docId} {
+      allow read, write: if logado() && eu() == uid;
+    }
+  }
+}
