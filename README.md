@@ -4,6 +4,10 @@ App de doações perto de casa. Quem tem algo sobrando publica na vitrine, quem 
 
 É um site instalável (PWA): abre por um link e pode ser instalado na tela inicial do celular, no Android e no iPhone.
 
+**Acesse:** https://cristiansouza01.github.io/elo-solidario/
+
+O site é publicado no GitHub Pages automaticamente a cada envio para a branch `main` (veja `.github/workflows/pages.yml`). O login e o banco de dados ficam no Firebase.
+
 ## O que o app faz
 
 - Entrar com conta Google ou com e-mail e senha, com a opção "Esqueci minha senha"
